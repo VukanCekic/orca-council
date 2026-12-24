@@ -15,6 +15,16 @@
     agy: { name: 'Gemini', cli: 'agy', maker: 'Google' }
   }
   var MODEL = { opus: 'Opus', sonnet: 'Sonnet', 'gpt-6.1-sol': 'GPT-6.1 Sol', 'gemini-4-argon-high': 'Gemini 4 Argon (high)' }
+  function identity(p) {
+    var provider = p.provider || p.engine
+    var slot = /^reviewer[123]$/.test(p.engine) ? 'Reviewer ' + p.engine.slice(-1) : null
+    return { name: slot || (ENG[provider] || {}).name || 'Member', provider: provider }
+  }
+  function chosen(v) {
+    var id = v.verdict.favouredEngine
+    var p = v.members.find(function (m) { return m.engine === id })
+    return p ? identity(p) : null
+  }
   function modelLine(engine, slug) {
     var e = ENG[engine]
     if (!e) return slug || ''
@@ -82,13 +92,13 @@
     if (p.state === 'queued') return { cls: 's-wait', mark: '<span class="dot"></span>', word: 'Queued' }
     var ph = p.live && p.live.phase
     var word = { thinking: 'Thinking', writing: 'Writing', tool: 'Reading files', working: 'Working', finished: 'Finishing' }[ph] || 'Starting'
-    if (ph === 'tool' && p.live.tool) word = (p.engine === 'codex' ? 'Running a command' : 'Using ' + p.live.tool)
+    if (ph === 'tool' && p.live.tool) word = (p.provider === 'codex' ? 'Running a command' : 'Using ' + p.live.tool)
     return { cls: 's-work', mark: '<span class="spin" aria-hidden="true"></span>', word: word }
   }
   function liveNote(p) {
     var ph = p.live && p.live.phase
-    if (p.engine === 'codex' && ph !== 'writing') return 'Codex sends its whole answer at the end, so there is nothing to preview yet.'
-    if (ph === 'thinking') return p.engine === 'agy' ? 'Quiet while it thinks; text appears once it starts writing.' : 'Its reasoning stays private; the answer streams in once it starts writing.'
+    if (p.provider === 'codex' && ph !== 'writing') return 'Codex sends its whole answer at the end, so there is nothing to preview yet.'
+    if (ph === 'thinking') return p.provider === 'agy' ? 'Quiet while it thinks; text appears once it starts writing.' : 'Its reasoning stays private; the answer streams in once it starts writing.'
     if (ph === 'tool') return 'Reading the files the brief points to.'
     if (!ph || ph === 'starting') return 'Starting up.'
     return ''
@@ -101,13 +111,13 @@
     if (v.state === 'stale') return 'The council stopped without finishing (its process is gone).'
     if (v.state === 'running') {
       if (v.phase === 'chair') return 'All answers are in (' + done + ' of ' + ms.length + '). The blind chair is judging them.'
-      var busy = ms.filter(function (m) { return m.state === 'running' }).map(function (m) { return ENG[m.engine].name })
+      var busy = ms.filter(function (m) { return m.state === 'running' }).map(function (m) { return identity(m).name })
       if (!done) return 'The members are answering at the same time, without seeing each other.'
       return done + ' of ' + ms.length + ' have answered. Still working: ' + busy.join(', ') + '.'
     }
     var vd = v.verdict
     if (!vd) return 'Done.'
-    var fe = vd.favouredEngine && ENG[vd.favouredEngine] ? ENG[vd.favouredEngine].name : null
+    var fe = chosen(v) && chosen(v).name
     var s = vd.favoured && vd.favoured !== 'none' ? 'The chair favoured ' + vd.favoured + (fe ? ' (' + fe + ')' : '') : 'The chair favoured no single answer'
     if (vd.confidence) s += ', confidence ' + vd.confidence
     var n = (vd.needsYou || []).length
@@ -152,7 +162,7 @@
   function hero(v) {
     var vd = v.verdict
     if (!vd) return ''
-    var fe = vd.favouredEngine, en = fe && ENG[fe]
+    var en = chosen(v), fe = en && en.provider
     var conf = vd.confidence ? '<span class="pill ' + (vd.confidence === 'high' ? 's-ok' : vd.confidence === 'medium' ? 's-soon' : 's-risk') + '">Confidence ' + esc(vd.confidence) + '</span>' : ''
     var needs = (vd.needsYou || [])
     var head = '<div class="hk"><b>Verdict</b>' + conf + (needs.length ? '<span class="pill s-now"><span class="dot"></span>Needs you: ' + needs.length + '</span>' : '') +
@@ -178,7 +188,7 @@
   }
 
   function lane(v, p) {
-    var e = ENG[p.engine] || { name: p.engine, cli: '', maker: '' }
+    var e = identity(p)
     var s = memberState(p)
     var live = p.state === 'running' && v.state === 'running'
     var isFav = v.verdict && v.verdict.favouredEngine === p.engine
@@ -200,8 +210,8 @@
     var lab = p.label ? '<span class="pill s-wait lab" title="Its blind label: the chair saw this answer as ' + esc(p.label) + '">was ' + esc(p.label) + '</span>' : ''
     var ans = st.open[p.engine] ? '<div class="ans">' + (st.answers[p.engine] != null ? md(st.answers[p.engine]) : '<span class="mute">Loading…</span>') + '</div>' : ''
     return '<article class="lane ' + s.cls + (live ? ' is-live' : '') + (isFav ? ' is-fav' : '') + (st.landed && st.landed[p.engine] ? ' landed' : '') + '" aria-label="' + esc(e.name) + '">' +
-      '<div class="lh"><span class="av">' + logo(p.engine, 20) + badge + '</span>' +
-      '<div class="who"><b>' + esc(e.name) + '</b><span>' + esc(modelLine(p.engine, p.model)) + '</span></div>' + timer(p) + '</div>' +
+      '<div class="lh"><span class="av">' + logo(e.provider, 20) + badge + '</span>' +
+      '<div class="who"><b>' + esc(e.name) + '</b><span>' + esc(modelLine(e.provider, p.model)) + '</span></div>' + timer(p) + '</div>' +
       '<div class="lstate">' + s.mark + esc(s.word) + '</div>' + body +
       '<div class="lf">' + openBtn + lab + '</div>' + ans + '</article>'
   }
@@ -232,7 +242,7 @@
     var ans = st.open.chair ? '<div class="ans">' + (st.answers.chair != null ? md(st.answers.chair) : '<span class="mute">Loading…</span>') + '</div>' : ''
     return '<section class="chair ' + s.cls + (on ? ' on' : '') + '" aria-label="Chair">' +
       '<span class="av av-chair"><img src="img/chair.png" alt=""></span>' +
-      '<div><div class="who"><b>Chair</b><span>Claude, blind: never told who wrote which answer</span></div>' +
+      '<div><div class="who"><b>Chair</b><span>' + esc(modelLine(c.provider, c.model)) + ' · Blind judge</span></div>' +
       '<div class="lstate" style="margin:8px 0 0">' + s.mark + esc(s.word) + '</div>' + body + btn + ans + '</div>' + timer(c) + '</section>'
   }
 

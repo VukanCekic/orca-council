@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// council.mjs: three AI CLIs answer the same brief independently, then Claude judges the answers blind.
+// council.mjs: reviewers answer independently, then the selected chair judges the answers blind.
 //
 //   node runner/council.mjs decision "Should we move the cache to Redis?" --context docs/cache.md
 //   node runner/council.mjs deliverable --brief review.md --project ./site
@@ -22,6 +22,7 @@ import crypto from 'node:crypto'
 import { parseArgs } from 'node:util'
 import { spawnSync } from 'node:child_process'
 import { MEMBER_ENGINES, engineModels, resolveEngine, memberSpec, chairSpec, runParallel, killAll, readText, writeText, appendLine, writeJsonAtomic } from './engines.mjs'
+import { validateLineup, seats } from '../lib/lineup.mjs'
 import { QUESTION_RE } from '../lib/council-view.mjs'
 
 const G_OK = '✔', G_NO = '✖', G_YOU = '●', G_WARN = '⚠'
@@ -35,6 +36,7 @@ const USAGE = `usage: node council.mjs <decision|deliverable|facts> ("question" 
   --full              facts mode with all three members instead of codex alone
   --slug <name>       folder name (default: from the question)
   --timeout <min>     per engine (default 15)
+  --lineup <file>     JSON roles for reviewer1, reviewer2, reviewer3 and chair (provider and model each)
   --root <dir>        councils folder (default: <project>/.council, or $COUNCIL_ROOT)
   --dry-run           stand-in engines, no AI usage
   --pace <n>          with --dry-run: 1 plays the stand-ins at real speed (same as COUNCIL_FAKE_PACE)
@@ -56,7 +58,7 @@ function doctor() {
   const m = engineModels()
   log(`  models: claude=${m.claude} codex=${m.codex} agy=${m.agy} (override with COUNCIL_<ENGINE>_MODEL)`)
   log(`  councils folder: ${defaultRoot()} (the project's .council folder, or COUNCIL_ROOT)`)
-  log(found === 3 ? 'Ready.' : found ? `Ready with ${found} of 3 members (missing ones are skipped and the verdict says so).` : 'No member CLI found: install at least one, plus claude for the chair.')
+  log(found === 3 ? 'Ready.' : found ? `Ready with ${found} of 3 members (missing ones are skipped and the verdict says so).` : 'No member CLI found. Install the CLIs selected for your reviewers and chair.')
   process.exit(found ? 0 : 1)
 }
 
@@ -66,7 +68,7 @@ if (argv[0] === 'doctor') doctor()
 let parsed
 try {
   parsed = parseArgs({ args: argv, allowPositionals: true, options: {
-    brief: { type: 'string' }, question: { type: 'string' }, context: { type: 'string', multiple: true, default: [] },
+    lineup: { type: 'string' }, brief: { type: 'string' }, question: { type: 'string' }, context: { type: 'string', multiple: true, default: [] },
     slug: { type: 'string' }, project: { type: 'string' }, timeout: { type: 'string' }, members: { type: 'string' },
     full: { type: 'boolean', default: false }, 'dry-run': { type: 'boolean', default: false }, root: { type: 'string' },
     'no-open': { type: 'boolean', default: false }, pace: { type: 'string' }, help: { type: 'boolean', short: 'h', default: false }
@@ -109,19 +111,31 @@ if (opt.members) {
   const bad = planned.filter(e => !MEMBER_ENGINES.includes(e))
   if (bad.length || !planned.length) fail(`--members takes claude, codex and/or agy (got: ${opt.members})`)
 }
+let lineup = null
+if (opt.lineup !== undefined) {
+  if (opt.members) fail('Use --lineup or --members, not both')
+  try { lineup = validateLineup(JSON.parse(fs.readFileSync(opt.lineup, 'utf8'))) }
+  catch (error) { fail('Invalid Council roles: ' + error.message) }
+  planned = lite ? ['reviewer2'] : seats
+}
 const timeoutSec = timeoutMin * 60
 const warnings = []
-const models = engineModels()
+const defaults = engineModels()
+const roles = lineup || Object.fromEntries(MEMBER_ENGINES.map(provider => [provider, { provider, model: defaults[provider] }]))
+const judge = lineup?.chair || roles.claude
+const describe = id => lineup ? id + ' (' + roles[id].provider + ' / ' + roles[id].model + ')' : id
 const skipped = []
 // Engines the user blocked (COUNCIL_BLOCKED, comma list) or whose CLI is missing are skipped, and the verdict says so.
 const blocked = new Set(String(process.env.COUNCIL_BLOCKED || '').split(',').map(s => s.trim()).filter(Boolean))
-let engines = planned.filter(e => {
-  if (blocked.has(e)) { skipped.push(e); warnings.push(`${e} skipped (blocked by COUNCIL_BLOCKED)`); return false }
-  if (!dryRun) { try { resolveEngine(e) } catch (err) { skipped.push(e); warnings.push(`${e} skipped: ${err.message}`); return false } }
+const engines = planned.filter(e => {
+  const provider = roles[e].provider
+  if (blocked.has(provider)) { skipped.push(e); warnings.push(`${e} skipped (blocked by COUNCIL_BLOCKED)`); return false }
+  if (!dryRun) { try { resolveEngine(provider) } catch (err) { skipped.push(e); warnings.push(`${e} skipped: ${err.message}`); return false } }
   return true
 })
 if (!engines.length) fail(`no member can run: ${warnings.join('; ')}\nRun "node council.mjs doctor" to see what is missing.`)
-if (!dryRun) { try { resolveEngine('claude') } catch (err) { fail(`the chair needs claude: ${err.message}`) } }
+if (lineup && blocked.has(judge.provider)) fail('Chair provider blocked by COUNCIL_BLOCKED: ' + judge.provider)
+if (!dryRun) { try { resolveEngine(judge.provider) } catch (err) { fail('Chair unavailable: ' + err.message) } }
 
 // ---------------------------------------------------------------- a. folder
 const pad = (n) => String(n).padStart(2, '0')
@@ -140,8 +154,8 @@ const now = () => Date.now()
 const S = {
   schema: 1, kind: 'council', slug, dir: dirName, mode, size: lite ? 'Lite' : 'Full', dryRun, pid: process.pid,
   state: 'running', phase: 'setup', startedAt: now(), updatedAt: now(), endedAt: null,
-  members: engines.map(e => ({ engine: e, model: models[e], state: 'queued', startedAt: null, endedAt: null, seconds: null, error: null, limitHit: false, tldr: null })),
-  skipped, chair: { state: 'queued', startedAt: null, endedAt: null, seconds: null, error: null, tldr: null }, verdict: null, error: null
+  lineup, members: engines.map(e => ({ engine: e, ...roles[e], state: 'queued', startedAt: null, endedAt: null, seconds: null, error: null, limitHit: false, tldr: null })),
+  skipped, chair: { ...judge, state: 'queued', startedAt: null, endedAt: null, seconds: null, error: null, tldr: null }, verdict: null, error: null
 }
 function save() { S.updatedAt = now(); writeJsonAtomic(statusPath, S) }
 function tldrOf(text) {
@@ -226,7 +240,7 @@ low | medium | high, then one line on why`
 
 const files = opt.context.map(c => { const p = path.resolve(c); return { p, text: readText(p), cap: 0 } })
 const ctxHeader = '\n\n=== CONTEXT FILES (inlined; paths are on the machine you run on) ===\n'
-let budget = PROMPT_CAP - head.length - format.length - ctxHeader.length - files.length * 160
+let budget = PROMPT_CAP - head.length - format.length - ctxHeader.length - files.reduce((sum, f) => sum + f.p.length + 130, 1)
 if (files.length && budget < 1000) { warnings.push('brief alone is near the prompt cap; context files cut hard'); budget = 1000 }
 // Water-filling: small files keep everything, the rest share what is left equally.
 let left = budget
@@ -250,11 +264,16 @@ writeText(path.join(dir, 'member-prompt.md'), memberPrompt)
 // ---------------------------------------------------------------- d. members, in parallel
 log(`council: ${mode} (${S.size}) -> ${dir}`)
 log(`council: watch it in Orca: orca file open "${viewPath}" --focus`)
-log(`council: members ${engines.join(', ')} in parallel, timeout ${timeoutMin} min${dryRun ? ' [DRY RUN: stand-in engines]' : ''}`)
+log(`council: members ${engines.map(describe).join(', ')} in parallel, timeout ${timeoutMin} min${dryRun ? ' [DRY RUN: stand-in engines]' : ''}`)
 for (const w of warnings) log(`${G_WARN} ${w}`)
 if (!opt['no-open'] && process.env.COUNCIL_NO_OPEN !== '1') openInOrca(viewPath)
 
-const specs = engines.map(e => memberSpec({ engine: e, prompt: memberPrompt, projectDir, logDir: raw, answerFile: path.join(raw, `${e}.answer.md`), timeoutSec, dryRun, models }))
+const common = { timeoutSec, dryRun, logDir: raw, configuredCodex: !!lineup }
+const specs = engines.map(seat => {
+  const { provider, model } = roles[seat]
+  return memberSpec({ ...common, engine: provider, seat, prompt: memberPrompt, projectDir,
+    answerFile: path.join(raw, `${seat}.answer.md`), models: { [provider]: model } })
+})
 S.phase = 'members'
 const tm = now()
 for (const m of S.members) { m.state = 'running'; m.startedAt = tm }
@@ -265,13 +284,13 @@ for (const r of results) {
   if (!r.ok) warnings.push(`${r.name} did not answer: ${r.error}${r.limitHit ? ' (usage/rate limit message in its log)' : ''}`)
 }
 // agy runs in an empty throwaway folder. Anything in it means agy wrote files despite --mode plan.
-const agyWs = path.join(raw, 'agy-ws')
-if (fs.existsSync(agyWs)) {
+for (const spec of specs.filter(s => s.kind === 'agystream')) {
+  const agyWs = spec.cwd
   const stray = fs.readdirSync(agyWs, { recursive: true }).filter(f => { try { return fs.statSync(path.join(agyWs, f)).isFile() } catch { return false } })
-  if (stray.length) warnings.push(`SAFETY: agy wrote ${stray.length} file(s) into its throwaway folder raw/agy-ws despite --mode plan. Nothing in the project was reachable.`)
+  if (stray.length) warnings.push(`SAFETY: agy wrote ${stray.length} file(s) into its throwaway folder for ${spec.name} despite --mode plan.`)
 }
 const okResults = results.filter(r => r.ok)
-const memberLine = (r, label = null) => ({ engine: r.name, label, ok: r.ok, durationSec: r.durationSec, timedOut: r.timedOut, limitHit: r.limitHit })
+const memberLine = (r, label = null) => ({ engine: r.name, ...roles[r.name], label, ok: r.ok, durationSec: r.durationSec, timedOut: r.timedOut, limitHit: r.limitHit })
 if (!okResults.length) {
   const msg = `no member answered. Logs: ${raw}`
   writeText(path.join(dir, 'verdict.md'), `# Council FAILED: ${slug}\n\n${G_WARN} ${msg}\n\n${warnings.map(w => `- ${w}`).join('\n')}\n\nFAVOURED: none\n`)
@@ -294,7 +313,9 @@ writeText(path.join(dir, 'sealed.json'), JSON.stringify({ note: 'Label -> engine
 
 // ---------------------------------------------------------------- f. blind chair
 const REDACT = /\b(?:chat\s?gpt|gpt|claude|anthropic|codex|openai|gemini|google|antigravity|agy|opus|sonnet|haiku|sol|argon|deepmind)\b(?:[-\s]?\d[\w.]*(?:-[a-z]+)*)?/gi
-const protect = (t) => t.replace(REDACT, '[model]')
+const modelIds = [...new Set(planned.map(id => roles[id].model))].sort((a, b) => b.length - a.length)
+const redactModels = new RegExp('(?<![\\w])(?:' + modelIds.map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')(?![\\w])', 'gi')
+const protect = t => t.replace(redactModels, '[model]').replace(REDACT, '[model]')
 const CHAIR_TASK = {
   decision: 'Judge which answer gives the best decision and why. Where they disagree, say who is right.',
   deliverable: 'Judge which review catches what matters most before this reaches a client. Where they disagree, say who is right.',
@@ -335,11 +356,14 @@ ${ansBlock}`
 writeText(path.join(raw, 'chair-input.md'), chairPrompt)
 
 const chairDir = fs.mkdtempSync(path.join(os.tmpdir(), 'council-chair-'))
-log('council: chair (claude, blind, no tools)...')
+log('council: blind chair (' + judge.provider + ' / ' + judge.model + ')...')
 S.phase = 'chair'; S.chair.state = 'running'; S.chair.startedAt = now(); save()
 let chair
 try {
-  [chair] = await runParallel([chairSpec({ prompt: chairPrompt, emptyDir: chairDir, logDir: raw, answerFile: path.join(raw, 'chair.answer.md'), timeoutSec, dryRun, models })])
+  const spec = chairSpec({ ...common, prompt: chairPrompt, emptyDir: chairDir, provider: judge.provider,
+    answerFile: path.join(raw, 'chair.answer.md'), models: { [judge.provider]: judge.model } })
+  const results = await runParallel([spec])
+  chair = results[0]
 } finally { try { fs.rmSync(chairDir, { recursive: true, force: true }) } catch { /* ignore */ } }
 const cs = S.chair
 cs.state = chair.ok ? 'done' : chair.timedOut ? 'timeout' : 'failed'
@@ -361,12 +385,12 @@ if (!chair.ok) warnings.push(`chair failed: ${chair.error}; the answers are in a
 
 // ---------------------------------------------------------------- verdict.md, then g. unseal
 const resultOf = (e) => results.find(r => r.name === e)
-const out = [`# Council verdict: ${slug}`, '', `${date} | mode **${mode}** (${S.size}) | answers: ${okResults.length} of ${planned.length} | chair: blind Claude${dryRun ? ' | DRY RUN (stand-in engines)' : ''}`]
+const out = [`# Council verdict: ${slug}`, '', `${date} | mode **${mode}** (${S.size}) | answers: ${okResults.length} of ${planned.length} | chair: blind ${judge.provider} (${judge.model})${dryRun ? ' | DRY RUN (stand-in engines)' : ''}`]
 if (mode === 'deliverable') out.push('', `> ${G_WARN} Your own checks are still required. A council verdict is never proof that a file works.`)
 if (warnings.length) { out.push(''); for (const w of warnings) out.push(`> ${G_WARN} ${w}`) }
 out.push('', chair.ok ? body : `Chair failed: ${chair.error}. Read answers/ yourself.`)
 out.push('', '---', '', '## Unsealed (after the chair finished)', '')
-for (const k of Object.keys(mapping)) out.push(`- ${k} = **${mapping[k]}** (${models[mapping[k]]}, ${resultOf(mapping[k]).durationSec} s)${k === fav ? ' <- favoured' : ''}`)
+for (const k of Object.keys(mapping)) out.push(`- ${k} = **${mapping[k]}** (${roles[mapping[k]].provider} / ${roles[mapping[k]].model}, ${resultOf(mapping[k]).durationSec} s)${k === fav ? ' <- favoured' : ''}`)
 for (const r of results.filter(x => !x.ok)) out.push(`- (no label) = **${r.name}**: did not answer, ${r.error}`)
 for (const e of skipped) out.push(`- (no label) = **${e}**: skipped`)
 out.push('', `FAVOURED: ${fav}`)
@@ -378,7 +402,7 @@ const labelOf = Object.fromEntries(Object.entries(mapping).map(([k, e]) => [e, k
 const status = !chair.ok ? 'chair-failed' : degraded ? 'degraded' : 'ok'
 appendLine(path.join(councilsRoot, 'index.jsonl'), JSON.stringify({ date, slug, dir: dirName, mode, size: S.size, status, dryRun,
   members: results.map(r => memberLine(r, labelOf[r.name] || null)),
-  chair: { ok: chair.ok, durationSec: chair.durationSec, timedOut: chair.timedOut, limitHit: chair.limitHit },
+  chair: { ...judge, ok: chair.ok, durationSec: chair.durationSec, timedOut: chair.timedOut, limitHit: chair.limitHit },
   confidence: conf, favoured: fav, favouredEngine: favEngine, skipped, warnings }))
 // The label -> engine mapping goes into the live status only now, after the chair finished.
 S.verdict = { favoured: fav, favouredEngine: favEngine, confidence: conf, status, answers: okResults.length, planned: planned.length,

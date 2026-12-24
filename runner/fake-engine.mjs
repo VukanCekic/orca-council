@@ -55,12 +55,17 @@ async function main() {
   if (inList(process.env.COUNCIL_FAKE_SLOW)) await new Promise(r => setTimeout(r, 600000))
   if (inList(process.env.COUNCIL_FAKE_FAIL)) { process.stderr.write('Error: rate limit reached, try again later (fake)\n'); process.exit(1) }
 
-  if (engine === 'chair') {
+  if (engine === 'chair' || process.argv.includes('--judge')) {
+    if (engine === 'agy') stdin = argOf('--prompt')
     const labels = [...stdin.matchAll(/^=== ANSWER ([A-C]) ===/gm)].map(m => m[1])
     const fav = labels[0] || 'none'
     const q = labels.map(l => `- ${l}: fake answer, adequate.`).join('\n')
     const out = `## TL;DR\nGo with ${fav}; the fake answers agree on the basics.\n\n## ✔ Agreed\n- Fake agreement point.\n\n## ✖ Disagreed\n- Fake disagreement; ${fav} is right because it is first.\n\n## ● Needs you\n- Fake decision for the user.\n\n## Verdict\nFake verdict: go with ${fav}.\n\n## Confidence\nmedium: fake run.\n\n## Answer quality\n${q}\n\nFAVOURED: ${fav}\n`
-    await claudeStream(out, 6, 8)
+    if (engine === 'agy') await agyStream(out, 6, 8)
+    else if (engine === 'codex') {
+      fs.writeFileSync(argOf('--out'), out, 'utf8')
+      await line({ type: 'item.completed', item: { type: 'agent_message', text: out } })
+    } else await claudeStream(out, 6, 8)
     return
   }
   // Each stand-in names itself, so the tests can prove the chair's copy is redacted.

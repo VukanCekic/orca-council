@@ -1,8 +1,9 @@
 // Council worker (trusted-worker `main`).
 // The Council tab (editor/) and the Ask panel (panel/) call it with plugin.request; it answers from files and from
-// Orca's host API. It starts no process itself: a council runs in a "Council" terminal that Orca opens on request.
+// Orca's host API. It lists local models on request. The Council run itself starts in a terminal that Orca opens on request.
 //   council.view / council.answer   READ-ONLY: one council's status, streams, answers, verdict (lib/council-view.mjs)
 //   council.workspaces / ask / history / open   the Ask panel (lib/ask.mjs)
+import { loadCatalog } from './lib/catalog.mjs'
 import os from 'node:os'
 import path from 'node:path'
 import { readCouncilView, readCouncilAnswer, parseViewDoc } from './lib/council-view.mjs'
@@ -28,6 +29,7 @@ function viewRef(input) {
 }
 
 export default function activate(orca) {
+  orca.panels.handle('council.models', () => loadCatalog())
   orca.panels.handle('council.view', async (input) => {
     const ref = viewRef(input)
     if (ref.error) return { ok: false, error: ref.error, now: Date.now() }

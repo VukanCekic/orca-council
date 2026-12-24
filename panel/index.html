@@ -12,7 +12,7 @@
   <header class="ah">
     <span class="brand">Council</span>
     <h1>Ask the council</h1>
-    <p class="lede">Claude, GPT and Gemini answer blind. A blind chair judges.</p>
+    <p class="lede">Reviewers answer independently. The chair judges anonymous answers.</p>
   </header>
 
   <form id="f" class="box" autocomplete="off">
@@ -21,7 +21,7 @@
     <p id="ws-note" class="note" hidden></p>
 
     <label class="lbl" for="q">Question</label>
-    <textarea id="q" class="field" rows="4" placeholder="Should we put Redis in front of the orders API?" required></textarea>
+    <textarea id="q" class="field" rows="3" placeholder="Should we put Redis in front of the orders API?" required></textarea>
 
     <div class="modes" role="radiogroup" aria-label="Mode">
       <label><input type="radio" name="mode" value="decision" checked><span>Decision</span></label>
@@ -30,15 +30,27 @@
     </div>
     <p id="mode-help" class="note">One clear recommendation, defended.</p>
 
+    <section class="roles" aria-labelledby="role-heading">
+      <div class="rolebar">
+        <h2 id="role-heading">Council roles</h2>
+        <button type="button" id="reuse" hidden>Use last</button>
+        <button type="button" id="reset">Reset</button>
+      </div>
+      <label class="trial" id="all-facts" hidden><input id="full" type="checkbox"> Use all three reviewers</label>
+      <div class="role-grid columns" aria-hidden="true"><span>Role</span><span>Provider</span><span>Model</span></div>
+      <div id="roles"></div>
+      <p class="note" id="catalog-note" role="status">Loading models…</p>
+    </section>
+
     <details class="more">
       <summary>Context files <span class="mute">optional</span></summary>
       <input id="ctx" class="field" placeholder="docs/plan.md, src/cache.ts">
       <p class="note">Paths inside the workspace, comma separated. Each is given to every member.</p>
     </details>
 
-    <label class="trial"><input id="dry" type="checkbox"> Trial run with stand-in models <span class="mute">free, about 45 s</span></label>
+    <label class="trial"><input id="dry" type="checkbox"> Trial run <span class="mute">Stand-ins · no AI usage</span></label>
 
-    <button id="go" class="go" type="submit">Ask the council</button>
+    <button id="go" disabled class="go" type="submit">Ask the council</button>
     <p id="status" class="status" role="status" aria-live="polite"></p>
     <p id="clis" class="clis"></p>
   </form>

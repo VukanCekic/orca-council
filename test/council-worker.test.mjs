@@ -52,7 +52,7 @@ test('the tab view and full-answer requests never touch the host API or storage'
     } })
   }
   activate(orca)
-  assert.deepEqual([...handlers.keys()].sort(), ['council.answer', 'council.ask', 'council.history', 'council.open', 'council.view', 'council.workspaces'])
+  assert.deepEqual([...handlers.keys()].sort(), ['council.answer', 'council.ask', 'council.history', 'council.models', 'council.open', 'council.view', 'council.workspaces'])
 
   const doc = JSON.stringify({ schema: 1, kind: 'blind-panel', dir })
   const view = await handlers.get('council.view')({ doc })

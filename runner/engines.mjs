@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const FAKE_ENGINE = path.join(HERE, 'fake-engine.mjs')
 export const WIN = process.platform === 'win32'
-export const MEMBER_ENGINES = ['claude', 'codex', 'agy']
+import { providers as MEMBER_ENGINES } from '../lib/lineup.mjs'
+export { MEMBER_ENGINES }
 
 // Default models. Override per engine with COUNCIL_CLAUDE_MODEL, COUNCIL_CODEX_MODEL, COUNCIL_AGY_MODEL
 // (any model id the CLI accepts: `claude --help`, `codex debug models`, `agy models`).
@@ -70,7 +71,7 @@ export function shimTarget(shim) {
   // Every "%dp0%\..." path in the shim, minus its optional local node.exe; the launcher is the last one.
   const hits = [...t.matchAll(/"%~?dp0%?[\\/]?([^"%\r\n]+?\.(?:js|mjs|cjs|exe))"/gi)].map(m => m[1]).filter(f => !/(^|[\\/])node\.exe$/i.test(f))
   if (!hits.length) return null
-  const p = path.join(path.dirname(shim), hits[hits.length - 1].replace(/^[\\/]+/, ''))
+  const p = path.join(path.dirname(shim), hits[hits.length - 1].split(/[\\/]+/).join(path.sep))
   return fs.existsSync(p) ? p : null
 }
 
@@ -121,50 +122,88 @@ const AGY_NOTE = 'NOTE FOR THIS RUN: you cannot read files, browse or run tools.
 
 function fake(engine, extra = []) { return { exe: process.execPath, args: [FAKE_ENGINE, engine, ...extra] } }
 
+// Keep the provider configured in Codex. Exclude MCP, plugins, hooks and notifications
+// for this invocation only. Confirm that the overrides took effect before starting a turn.
+// Only server names are used. Never log the full MCP list or pass credentials as arguments.
+export function codexSettings(cwd, cli = resolveEngine('codex')) {
+  const args = ['--disable', 'hooks', '--disable', 'plugins', '--disable', 'apps', '-c', 'notify=[]']
+  function enabled() {
+    const result = spawnSync(cli.exe, [...cli.prefix, 'mcp', 'list', '--json', ...args],
+      { cwd, encoding: 'utf8', timeout: 8000, windowsHide: true })
+    if (result.status !== 0) throw new Error('Could not inspect Codex extensions')
+    const servers = JSON.parse(result.stdout)
+    if (!Array.isArray(servers)) throw new Error('Unknown Codex extension format')
+    return servers.filter(server => server.enabled !== false)
+  }
+  try {
+    for (const { name } of enabled()) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error('Unsupported server name')
+      args.push('-c', 'mcp_servers.' + name + '.enabled=false')
+    }
+    if (enabled().length) throw new Error('Could not isolate Codex extensions')
+    return [...args, '--no-read-memories', '--no-subagents']
+  } catch {
+    throw new Error('Could not verify that Codex MCP servers are disabled. Check the Codex CLI or select a different provider.')
+  }
+}
+
 // One member's spec. o: { engine, prompt, projectDir, logDir, answerFile, timeoutSec, dryRun, models, env }
 export function memberSpec(o) {
   const { engine, prompt, projectDir, logDir, answerFile, timeoutSec, dryRun } = o
   const models = o.models || engineModels()
-  const base = { name: engine, logDir, answerFile, timeoutSec, outFile: path.join(logDir, `${engine}.out.txt`), errFile: path.join(logDir, `${engine}.err.txt`) }
+  const name = o.seat || engine
+  const base = { name, logDir, answerFile, timeoutSec, outFile: path.join(logDir, `${name}.out.txt`), errFile: path.join(logDir, `${name}.err.txt`) }
   if (engine === 'claude') {
-    const r = dryRun ? fake('claude') : (() => { const e = resolveEngine('claude', o.env); return { exe: e.exe, args: [...claudeReadOnly(models.claude), ...CLAUDE_STREAM] } })()
+    const r = dryRun ? fake('claude') : (() => { const e = resolveEngine('claude', o.env); return { exe: e.exe, args: [...e.prefix, ...claudeReadOnly(models.claude), ...CLAUDE_STREAM] } })()
     return { ...base, ...r, stdin: prompt, cwd: projectDir, removeEnv: CLAUDE_HOST_ENV, kind: 'claudestream' }
   }
   if (engine === 'codex') {
-    // Read-only: -s read-only, --ignore-user-config (no MCP servers from config.toml, which run outside the
-    // sandbox), --ephemeral (no session files). Answer = the -o last-message file; --json events show progress.
-    const last = path.join(logDir, 'codex.last.md')
+    // Only opt in to local provider routing from the terminal environment, never from a workspace file.
+    const last = path.join(logDir, name + '.last.md')
     let r
     if (dryRun) r = fake('codex', ['--out', last])
     else {
       const e = resolveEngine('codex', o.env)
+      const settings = o.configuredCodex && process.env.COUNCIL_CODEX_USE_CONFIG === '1' ? codexSettings(projectDir, e) : ['--ignore-user-config']
       // Native Windows needs a sandbox implementation picked, and --ignore-user-config drops config.toml.
       const winSandbox = WIN ? ['-c', 'windows.sandbox=mxc'] : []
       r = { exe: e.exe, args: [...e.prefix, 'exec', '--skip-git-repo-check', '-s', 'read-only', '-C', projectDir, ...winSandbox,
-        '-m', models.codex, '-c', 'model_reasoning_effort=high', '--ignore-user-config', '--ephemeral', '--color', 'never', '-o', last, '--json', '-'] }
+        '-m', models.codex, '-c', 'model_reasoning_effort=high', ...settings, '--ephemeral', '--color', 'never', '-o', last, '--json', '-'] }
     }
     return { ...base, ...r, stdin: prompt, cwd: projectDir, kind: 'codex', codexLastFile: last }
   }
   if (engine === 'agy') {
     // No stdin prompt: the prompt is an argument. --mode plan + --sandbox, and it runs in an empty folder under
     // raw/ (its context is already inlined), so a regression cannot touch the project.
-    const ws = path.join(logDir, 'agy-ws')
+    const ws = o.emptyDir || path.join(logDir, name + '-ws')
     fs.mkdirSync(ws, { recursive: true })
     const printSec = Math.max(30, Math.floor(timeoutSec - 20))
+    const cli = dryRun ? null : resolveEngine('agy', o.env)
     const r = dryRun ? fake('agy', ['--prompt', prompt])
-      : { exe: resolveEngine('agy', o.env).exe, args: ['-p', AGY_NOTE + prompt, '--mode', 'plan', '--sandbox', '--model', models.agy, '--output-format', 'stream-json', '--print-timeout', `${printSec}s`] }
+      : { exe: cli.exe, args: [...cli.prefix, '-p', AGY_NOTE + prompt, '--mode', 'plan', '--sandbox', '--model', models.agy, '--output-format', 'stream-json', '--print-timeout', `${printSec}s`] }
     return { ...base, ...r, stdin: '', cwd: ws, kind: 'agystream' }
   }
   throw new Error(`unknown engine ${engine}`)
 }
 
-// The blind chair: no tools at all, no MCP, no settings, in an empty folder; answers on stdin.
+// Every chair runs in an empty directory. Claude has no tools. Other CLIs use their sandbox and the same judging instructions.
 export function chairSpec(o) {
   const { prompt, emptyDir, logDir, answerFile, timeoutSec, dryRun } = o
   const models = o.models || engineModels()
+  const provider = o.provider || 'claude'
+  if (provider !== 'claude') {
+    const spec = memberSpec({ ...o, engine: provider, seat: 'chair', projectDir: emptyDir,
+      prompt: CHAIR_SYSTEM_PROMPT + '\n\n' + prompt })
+    if (dryRun) spec.args.push('--judge')
+    else if (provider === 'codex') spec.args.splice(-1, 0, '--disable', 'shell_tool', '--disable', 'unified_exec',
+      '-c', 'web_search="disabled"')
+    else spec.args.push('--disable-slash-commands')
+    return spec
+  }
+  const cli = dryRun ? null : resolveEngine('claude', o.env)
   const r = dryRun ? fake('chair') : {
-    exe: resolveEngine('claude', o.env).exe,
-    args: ['-p', '--model', models.claude, '--effort', 'high', '--tools', '', '--system-prompt', CHAIR_SYSTEM_PROMPT,
+    exe: cli.exe,
+    args: [...cli.prefix, '-p', '--model', models.claude, '--effort', 'high', '--tools', '', '--system-prompt', CHAIR_SYSTEM_PROMPT,
       '--permission-mode', 'dontAsk', '--permission-prompts', 'none', '--restricted', '--strict-mcp-config', '--no-session-persistence', ...CLAUDE_STREAM]
   }
   return { name: 'chair', ...r, stdin: prompt, cwd: emptyDir, logDir, answerFile, timeoutSec, removeEnv: CLAUDE_HOST_ENV, kind: 'claudestream',
